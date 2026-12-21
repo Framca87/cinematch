@@ -1,0 +1,33 @@
+databases:
+  - name: cinematch-db
+    databaseName: cinematch
+    user: cinematch
+    region: frankfurt
+    # "free" sirve para probar (Render caduca las BD gratuitas a los 30 días).
+    # Cambia a "starter" o usa un PostgreSQL gratuito permanente (ej. Neon) para 24/7 sin caducidad.
+    plan: free
+
+services:
+  - type: web
+    name: cinematch
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    region: frankfurt
+    # "free" suspende el servicio tras 15 min de inactividad.
+    # Cambia a "starter" para disponibilidad 24/7 instantánea sin reposo.
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: ENABLE_BACKGROUND_JOBS
+        value: "true"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cinematch-db
+          property: connectionString
+      - key: TMDB_API_KEY
+        sync: false
