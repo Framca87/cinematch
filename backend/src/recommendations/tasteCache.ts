@@ -10,6 +10,7 @@ export interface TasteProfile {
   languageWeights: Map<string, number>;
   topGenres: string[];
   topDirectors: string[];
+  topActors: string[];
   builtAt: number;
 }
 

@@ -80,6 +80,7 @@ export interface RecommendationResponse {
     averageRating: number | null;
     topGenres: string[];
     topDirectors: string[];
+    topActors: string[];
   };
 }
 

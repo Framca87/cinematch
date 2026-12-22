@@ -25,6 +25,20 @@ export function createMoviesRouter(db: DbClient, ingestion: IngestionService): R
         'SELECT DISTINCT UNNEST(genres) AS genre FROM movies ORDER BY genre ASC'
       );
 
+      const directorsRes = await db.query<{ director: string }>(
+        `SELECT DISTINCT director
+         FROM movies
+         WHERE director IS NOT NULL AND TRIM(director) <> ''
+         ORDER BY director ASC`
+      );
+
+      const actorsRes = await db.query<{ actor: string }>(
+        `SELECT DISTINCT actor
+         FROM (SELECT UNNEST("cast") AS actor FROM movies) AS t
+         WHERE actor IS NOT NULL AND TRIM(actor) <> ''
+         ORDER BY actor ASC`
+      );
+
       const platformsRes = await db.query<{
         id: string;
         slug: string;
@@ -46,6 +60,8 @@ export function createMoviesRouter(db: DbClient, ingestion: IngestionService): R
           label: LANGUAGE_LABELS[r.code] || r.code.toUpperCase(),
         })),
         genres: genresRes.rows.map((r) => r.genre),
+        directors: directorsRes.rows.map((r) => r.director),
+        actors: actorsRes.rows.map((r) => r.actor),
         countries: SUPPORTED_COUNTRIES,
         platforms: platformsRes.rows.map((p) => ({
           id: p.id,

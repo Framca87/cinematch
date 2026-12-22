@@ -15,12 +15,17 @@ export interface RecommendationFilters {
   requireSpanishSubtitles?: boolean;
   includeGenres?: string[];
   excludeGenres?: string[];
+  actors?: string[];
+  actorsMatch?: 'any' | 'all';
+  directors?: string[];
   yearFrom?: number | null;
   yearTo?: number | null;
   maxRuntime?: number | null;
   minRating?: number | null;
   ratingSource?: 'combined' | 'tmdb' | 'imdb';
   excludeMovieIds?: string[];
+  /** Activa muestreo ponderado dentro del top de afinidad para variar recomendaciones. */
+  randomize?: boolean;
 }
 
 export interface PlatformOfferDto {
@@ -68,11 +73,62 @@ export interface RecommendedMovieDto {
 
 interface WatchedRow {
   rating_1_to_10: number | null;
+  watched_at: string | Date | null;
   genres: string[] | null;
   director: string | null;
   cast: string[] | null;
   year: number | null;
   original_language: string | null;
+}
+
+/** Pesos individuales para los 5 actores principales en el perfil de gustos. */
+export const ACTOR_PROFILE_WEIGHTS = [1.0, 0.85, 0.7, 0.55, 0.4] as const;
+
+/** Multiplicadores individuales para los 5 actores principales al puntuar una candidata. */
+export const ACTOR_SCORE_MULTIPLIERS = [0.9, 0.75, 0.6, 0.45, 0.3] as const;
+
+const RECENCY_HALF_LIFE_DAYS = 365;
+const RECENCY_MIN_FLOOR = 0.35;
+const RECENCY_FALLBACK = 0.65;
+
+/**
+ * Calcula un factor de peso temporal (0.35–1.00) según hace cuánto se vio la película.
+ * Vida media de 365 días con suelo mínimo de 0.35 para que los clásicos favoritos sigan contando.
+ */
+export function computeRecencyFactor(
+  watchedAt: string | Date | null | undefined,
+  nowMs: number = Date.now()
+): number {
+  if (!watchedAt) return RECENCY_FALLBACK;
+  const watchedMs = watchedAt instanceof Date ? watchedAt.getTime() : new Date(watchedAt).getTime();
+  if (!Number.isFinite(watchedMs)) return RECENCY_FALLBACK;
+  const daysAgo = Math.max(0, (nowMs - watchedMs) / 86_400_000);
+  const decay = Math.pow(0.5, daysAgo / RECENCY_HALF_LIFE_DAYS);
+  return RECENCY_MIN_FLOOR + (1 - RECENCY_MIN_FLOOR) * decay;
+}
+
+/**
+ * Selecciona una película del pool aplicando aleatoriedad controlada (softmax ligero)
+ * dentro de los mejores candidatos (top 5) para ofrecer variedad acorde al gusto.
+ */
+function pickWeightedCandidate<T extends { score: number }>(pool: T[], randomize: boolean): T | null {
+  if (pool.length === 0) return null;
+  pool.sort((a, b) => b.score - a.score);
+  if (!randomize || pool.length === 1) return pool[0];
+
+  const top = pool.slice(0, Math.min(5, pool.length));
+  const maxScore = top[0].score;
+  // Temperatura moderada: favorece claramente a las mejores sin ser siempre idéntico
+  const temperature = 2.0;
+  const weights = top.map((c) => Math.exp((c.score - maxScore) / temperature));
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+
+  let draw = Math.random() * totalWeight;
+  for (let i = 0; i < top.length; i++) {
+    draw -= weights[i];
+    if (draw <= 0) return top[i];
+  }
+  return top[0];
 }
 
 interface CandidateRow {
@@ -132,7 +188,7 @@ export async function buildTasteProfile(db: DbClient, userId: string): Promise<T
   if (cached) return cached;
 
   const res = await db.query<WatchedRow>(
-    `SELECT w.rating_1_to_10, m.genres, m.director, m."cast", m.year, m.original_language
+    `SELECT w.rating_1_to_10, w.watched_at, m.genres, m.director, m."cast", m.year, m.original_language
      FROM user_watched_movies w
      INNER JOIN movies m ON m.id = w.movie_id
      WHERE w.user_id = $1`,
@@ -147,14 +203,18 @@ export async function buildTasteProfile(db: DbClient, userId: string): Promise<T
 
   let ratedCount = 0;
   let ratingSum = 0;
+  const nowMs = Date.now();
 
   for (const row of res.rows) {
     // Centramos las notas alrededor de 5.5 para premiar 7-10 y penalizar 1-4.
     // Si una película está vista sin nota, aporta afinidad positiva leve (+0.4).
-    const delta =
+    const baseDelta =
       row.rating_1_to_10 !== null && row.rating_1_to_10 !== undefined
         ? (row.rating_1_to_10 - 5.5) / 2.2
         : 0.4;
+
+    const recencyFactor = computeRecencyFactor(row.watched_at, nowMs);
+    const delta = baseDelta * recencyFactor;
 
     if (row.rating_1_to_10 !== null && row.rating_1_to_10 !== undefined) {
       ratedCount++;
@@ -169,8 +229,12 @@ export async function buildTasteProfile(db: DbClient, userId: string): Promise<T
       addWeight(directorWeights, row.director, delta * 1.45);
     }
 
-    for (const actor of (row.cast ?? []).slice(0, 4)) {
-      addWeight(actorWeights, actor, delta * 0.6);
+    // 5 variables individuales para el reparto (peso decreciente según protagonismo)
+    const castList = row.cast ?? [];
+    for (let slot = 0; slot < Math.min(5, castList.length); slot++) {
+      const actor = castList[slot];
+      if (!actor) continue;
+      addWeight(actorWeights, actor, delta * ACTOR_PROFILE_WEIGHTS[slot]);
     }
 
     if (row.year) {
@@ -195,6 +259,7 @@ export async function buildTasteProfile(db: DbClient, userId: string): Promise<T
     languageWeights,
     topGenres: sortedTopKeys(genreWeights, 4),
     topDirectors: sortedTopKeys(directorWeights, 3),
+    topActors: sortedTopKeys(actorWeights, 5),
     builtAt: Date.now(),
   };
 
@@ -229,6 +294,7 @@ export async function getNextRecommendation(
     averageRating: number | null;
     topGenres: string[];
     topDirectors: string[];
+    topActors: string[];
   };
 }> {
   const countryCode = (filters.countryCode || 'ES').toUpperCase();
@@ -314,6 +380,9 @@ export async function getNextRecommendation(
   const langSet = new Set((filters.originalLanguages ?? []).map((l) => l.toLowerCase()));
   const includeGenres = (filters.includeGenres ?? []).map((g) => g.toLowerCase());
   const excludeGenres = new Set((filters.excludeGenres ?? []).map((g) => g.toLowerCase()));
+  const filterActors = (filters.actors ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean);
+  const filterDirectors = new Set((filters.directors ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean));
+  const actorsMatch = filters.actorsMatch ?? 'any';
   const sessionExclude = new Set(filters.excludeMovieIds ?? []);
   const ratingSource = filters.ratingSource ?? 'combined';
 
@@ -395,6 +464,21 @@ export async function getNextRecommendation(
       continue;
     }
 
+    // 6b) Filtro activable de actor/es y director/es
+    if (filterActors.length > 0) {
+      const movieCastLower = (movie.cast ?? []).map((a) => a.trim().toLowerCase());
+      const matchesActor =
+        actorsMatch === 'all'
+          ? filterActors.every((a) => movieCastLower.includes(a))
+          : filterActors.some((a) => movieCastLower.includes(a));
+      if (!matchesActor) continue;
+    }
+
+    if (filterDirectors.size > 0) {
+      const movieDirectorLower = (movie.director ?? '').trim().toLowerCase();
+      if (!movieDirectorLower || !filterDirectors.has(movieDirectorLower)) continue;
+    }
+
     // 7) Filtro de año y duración
     if (filters.yearFrom && (!movie.year || movie.year < filters.yearFrom)) continue;
     if (filters.yearTo && (!movie.year || movie.year > filters.yearTo)) continue;
@@ -447,17 +531,23 @@ export async function getNextRecommendation(
       reasons.push(`Encaja con tus géneros favoritos: ${likedMatchingGenres.slice(0, 2).join(', ')}`);
     }
 
-    // Afinidad de reparto
-    let actorAffinity = 0;
-    const likedActors: string[] = [];
-    for (const actor of (movie.cast ?? []).slice(0, 5)) {
+    // Afinidad de reparto: 5 variables independientes (una por cada actor principal)
+    const candidateCast = movie.cast ?? [];
+    const likedActors: Array<{ name: string; contribution: number }> = [];
+    for (let slot = 0; slot < Math.min(5, candidateCast.length); slot++) {
+      const actor = candidateCast[slot];
+      if (!actor) continue;
       const aW = profile.actorWeights.get(actor) ?? 0;
-      actorAffinity += aW;
-      if (aW > 0.5) likedActors.push(actor);
+      if (aW === 0) continue;
+      const contribution = aW * ACTOR_SCORE_MULTIPLIERS[slot];
+      affinity += contribution;
+      if (contribution > 0.25) {
+        likedActors.push({ name: actor, contribution });
+      }
     }
-    affinity += actorAffinity * 0.9;
     if (likedActors.length > 0 && reasons.length < 3) {
-      reasons.push(`Con ${likedActors[0]}, presente en títulos que valoraste bien`);
+      likedActors.sort((a, b) => b.contribution - a.contribution);
+      reasons.push(`Con ${likedActors[0].name}, presente en títulos que valoraste bien`);
     }
 
     // Afinidad por década e idioma
@@ -538,8 +628,7 @@ export async function getNextRecommendation(
               ? candidatesExceptLast
               : candidates;
 
-  pool.sort((a, b) => b.score - a.score);
-  const best = pool[0] ?? null;
+  const best = pickWeightedCandidate(pool, Boolean(filters.randomize));
 
   const tasteSummary = {
     watchedCount: profile.watchedCount,
@@ -547,6 +636,7 @@ export async function getNextRecommendation(
     averageRating: profile.averageRating,
     topGenres: profile.topGenres,
     topDirectors: profile.topDirectors,
+    topActors: profile.topActors,
   };
 
   if (!best) {

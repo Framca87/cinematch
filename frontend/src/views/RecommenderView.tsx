@@ -29,6 +29,8 @@ export function RecommenderView({
   const [selectedPlatformIds, setSelectedPlatformIds] = useState<string[]>([]);
   const [languages, setLanguages] = useState<LanguageOption[]>([]);
   const [genres, setGenres] = useState<string[]>([]);
+  const [availableActors, setAvailableActors] = useState<string[]>([]);
+  const [availableDirectors, setAvailableDirectors] = useState<string[]>([]);
 
   // Filtros de recomendación
   const [onlyUnwatched, setOnlyUnwatched] = useState(true);
@@ -37,11 +39,19 @@ export function RecommenderView({
   const [requireSpanishSubtitles, setRequireSpanishSubtitles] = useState(false);
   const [includeGenres, setIncludeGenres] = useState<string[]>([]);
   const [excludeGenres, setExcludeGenres] = useState<string[]>([]);
+  const [actorFilterEnabled, setActorFilterEnabled] = useState(false);
+  const [actorSearch, setActorSearch] = useState('');
+  const [selectedActors, setSelectedActors] = useState<string[]>([]);
+  const [actorsMatch, setActorsMatch] = useState<'any' | 'all'>('any');
+  const [directorFilterEnabled, setDirectorFilterEnabled] = useState(false);
+  const [directorSearch, setDirectorSearch] = useState('');
+  const [selectedDirectors, setSelectedDirectors] = useState<string[]>([]);
   const [yearFrom, setYearFrom] = useState<string>('');
   const [yearTo, setYearTo] = useState<string>('');
   const [maxRuntime, setMaxRuntime] = useState<string>('');
   const [minRating, setMinRating] = useState<string>('0');
   const [ratingSource, setRatingSource] = useState<'combined' | 'tmdb' | 'imdb'>('combined');
+  const [randomizeMode, setRandomizeMode] = useState(true);
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
 
   // Estado de recomendación
@@ -64,6 +74,8 @@ export function RecommenderView({
         apiRequest<{
           languages: LanguageOption[];
           genres: string[];
+          directors: string[];
+          actors: string[];
           countries: CountryOption[];
           platforms: StreamingPlatform[];
         }>(`/movies/metadata?country=${encodeURIComponent(targetCountry)}`),
@@ -73,6 +85,8 @@ export function RecommenderView({
       ]);
       setLanguages(meta.languages);
       setGenres(meta.genres);
+      setAvailableActors(meta.actors ?? []);
+      setAvailableDirectors(meta.directors ?? []);
       setCountries(meta.countries);
       setPlatforms(meta.platforms);
       // Mantener solo las plataformas contratadas válidas para el país elegido
@@ -105,12 +119,18 @@ export function RecommenderView({
             requireSpanishSubtitles,
             includeGenres: includeGenres.length > 0 ? includeGenres : undefined,
             excludeGenres: excludeGenres.length > 0 ? excludeGenres : undefined,
+            actors:
+              actorFilterEnabled && selectedActors.length > 0 ? selectedActors : undefined,
+            actorsMatch,
+            directors:
+              directorFilterEnabled && selectedDirectors.length > 0 ? selectedDirectors : undefined,
             yearFrom: yearFrom ? Number(yearFrom) : null,
             yearTo: yearTo ? Number(yearTo) : null,
             maxRuntime: maxRuntime ? Number(maxRuntime) : null,
             minRating: Number(minRating) > 0 ? Number(minRating) : null,
             ratingSource,
             excludeMovieIds: excludeList,
+            randomize: randomizeMode,
           }),
         });
         setData(res);
@@ -129,11 +149,17 @@ export function RecommenderView({
       requireSpanishSubtitles,
       includeGenres,
       excludeGenres,
+      actorFilterEnabled,
+      selectedActors,
+      actorsMatch,
+      directorFilterEnabled,
+      selectedDirectors,
       yearFrom,
       yearTo,
       maxRuntime,
       minRating,
       ratingSource,
+      randomizeMode,
       sessionSeenIds,
     ]
   );
@@ -170,6 +196,13 @@ export function RecommenderView({
     setRequireSpanishSubtitles(false);
     setIncludeGenres([]);
     setExcludeGenres([]);
+    setActorFilterEnabled(false);
+    setActorSearch('');
+    setSelectedActors([]);
+    setActorsMatch('any');
+    setDirectorFilterEnabled(false);
+    setDirectorSearch('');
+    setSelectedDirectors([]);
     setYearFrom('');
     setYearTo('');
     setMaxRuntime('');
@@ -329,6 +362,23 @@ export function RecommenderView({
           <div className={`switch ${onlyUnwatched ? 'on' : ''}`} />
         </div>
 
+        <div
+          className="toggle-row"
+          role="switch"
+          aria-checked={randomizeMode}
+          tabIndex={0}
+          onClick={() => setRandomizeMode((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setRandomizeMode((v) => !v);
+            }
+          }}
+        >
+          <span>Variedad aleatoria (acorde a tus gustos)</span>
+          <div className={`switch ${randomizeMode ? 'on' : ''}`} />
+        </div>
+
         <div className="field">
           <label>Idioma original</label>
           <div className="chip-group">
@@ -385,6 +435,146 @@ export function RecommenderView({
               );
             })}
           </div>
+        </div>
+
+        {/* Filtro activable por Actor/es */}
+        <div className="stack-sm">
+          <div
+            className="toggle-row"
+            role="switch"
+            aria-checked={actorFilterEnabled}
+            tabIndex={0}
+            onClick={() => setActorFilterEnabled((v) => !v)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setActorFilterEnabled((v) => !v);
+              }
+            }}
+          >
+            <span>Filtrar por actor/es</span>
+            <div className={`switch ${actorFilterEnabled ? 'on' : ''}`} />
+          </div>
+
+          {actorFilterEnabled && (
+            <div className="stack-sm" style={{ gap: 8 }}>
+              <input
+                type="search"
+                className="input"
+                placeholder="Buscar actor/actriz..."
+                value={actorSearch}
+                onChange={(e) => setActorSearch(e.target.value)}
+              />
+              {selectedActors.length > 0 && (
+                <div className="chip-group">
+                  {selectedActors.map((actor) => (
+                    <button
+                      key={actor}
+                      type="button"
+                      className="chip selected"
+                      onClick={() => toggleItem(selectedActors, actor, setSelectedActors)}
+                    >
+                      {actor} ✕
+                    </button>
+                  ))}
+                </div>
+              )}
+              {selectedActors.length > 1 && (
+                <select
+                  className="select"
+                  value={actorsMatch}
+                  onChange={(e) => setActorsMatch(e.target.value as 'any' | 'all')}
+                >
+                  <option value="any">Sale al menos uno de los actores</option>
+                  <option value="all">Salen todos los actores elegidos</option>
+                </select>
+              )}
+              <div className="chip-group" style={{ maxHeight: 112, overflowY: 'auto' }}>
+                {availableActors
+                  .filter(
+                    (a) =>
+                      !selectedActors.includes(a) &&
+                      a.toLowerCase().includes(actorSearch.trim().toLowerCase())
+                  )
+                  .slice(0, 24)
+                  .map((actor) => (
+                    <button
+                      key={actor}
+                      type="button"
+                      className="chip"
+                      onClick={() => toggleItem(selectedActors, actor, setSelectedActors)}
+                    >
+                      + {actor}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Filtro activable por Director */}
+        <div className="stack-sm">
+          <div
+            className="toggle-row"
+            role="switch"
+            aria-checked={directorFilterEnabled}
+            tabIndex={0}
+            onClick={() => setDirectorFilterEnabled((v) => !v)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setDirectorFilterEnabled((v) => !v);
+              }
+            }}
+          >
+            <span>Filtrar por director</span>
+            <div className={`switch ${directorFilterEnabled ? 'on' : ''}`} />
+          </div>
+
+          {directorFilterEnabled && (
+            <div className="stack-sm" style={{ gap: 8 }}>
+              <input
+                type="search"
+                className="input"
+                placeholder="Buscar director/a..."
+                value={directorSearch}
+                onChange={(e) => setDirectorSearch(e.target.value)}
+              />
+              {selectedDirectors.length > 0 && (
+                <div className="chip-group">
+                  {selectedDirectors.map((dir) => (
+                    <button
+                      key={dir}
+                      type="button"
+                      className="chip selected"
+                      onClick={() => toggleItem(selectedDirectors, dir, setSelectedDirectors)}
+                    >
+                      {dir} ✕
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="chip-group" style={{ maxHeight: 112, overflowY: 'auto' }}>
+                {availableDirectors
+                  .filter(
+                    (d) =>
+                      !selectedDirectors.includes(d) &&
+                      d.toLowerCase().includes(directorSearch.trim().toLowerCase())
+                  )
+                  .slice(0, 24)
+                  .map((dir) => (
+                    <button
+                      key={dir}
+                      type="button"
+                      className="chip"
+                      onClick={() => toggleItem(selectedDirectors, dir, setSelectedDirectors)}
+                    >
+                      + {dir}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
         </div>
 
         <button
@@ -511,6 +701,11 @@ export function RecommenderView({
                   {data.tasteSummary.topDirectors.slice(0, 1).map((d) => (
                     <span key={d} className="badge badge-blue">
                       Dir: {d}
+                    </span>
+                  ))}
+                  {data.tasteSummary.topActors.slice(0, 1).map((a) => (
+                    <span key={a} className="badge badge-teal">
+                      Reparto: {a}
                     </span>
                   ))}
                 </div>

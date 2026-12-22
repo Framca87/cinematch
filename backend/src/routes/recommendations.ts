@@ -15,12 +15,16 @@ const nextSchema = z.object({
   requireSpanishSubtitles: z.boolean().optional().default(false),
   includeGenres: z.array(z.string().trim()).optional(),
   excludeGenres: z.array(z.string().trim()).optional(),
+  actors: z.array(z.string().trim().min(1)).max(20).optional(),
+  actorsMatch: z.enum(['any', 'all']).optional().default('any'),
+  directors: z.array(z.string().trim().min(1)).max(20).optional(),
   yearFrom: z.number().int().min(1888).max(2100).nullable().optional(),
   yearTo: z.number().int().min(1888).max(2100).nullable().optional(),
   maxRuntime: z.number().int().min(30).max(600).nullable().optional(),
   minRating: z.number().min(0).max(10).nullable().optional(),
   ratingSource: z.enum(['combined', 'tmdb', 'imdb']).optional().default('combined'),
   excludeMovieIds: z.array(z.string().uuid()).optional(),
+  randomize: z.boolean().optional().default(false),
 });
 
 const feedbackSchema = z.object({

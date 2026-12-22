@@ -10,6 +10,11 @@ import { ImdbConnector } from '../ingestion/connectors/imdbConnector.js';
 import { JustWatchConnector } from '../ingestion/connectors/justwatchConnector.js';
 import { SourceGuard } from '../ingestion/rateLimiter.js';
 import { scaleLetterboxdRating } from '../letterboxd/parser.js';
+import {
+  ACTOR_PROFILE_WEIGHTS,
+  ACTOR_SCORE_MULTIPLIERS,
+  computeRecencyFactor,
+} from '../recommendations/engine.js';
 
 describe('CineMatch API & Seguridad End-to-End', () => {
   let db: DbClient;
@@ -392,5 +397,83 @@ describe('CineMatch API & Seguridad End-to-End', () => {
     expect(recRai.status).toBe(200);
     expect(recRai.body.recommendation).not.toBeNull();
     expect(recRai.body.recommendation.platforms.some((p: { slug: string }) => p.slug === 'raiplay')).toBe(true);
+  });
+
+  it('pondera por recencia y usa 5 pesos individuales decrecientes para el reparto', () => {
+    // 5 variables individuales de reparto estrictamente decrecientes
+    expect(ACTOR_PROFILE_WEIGHTS).toHaveLength(5);
+    expect(ACTOR_SCORE_MULTIPLIERS).toHaveLength(5);
+    for (let i = 0; i < 4; i++) {
+      expect(ACTOR_PROFILE_WEIGHTS[i]).toBeGreaterThan(ACTOR_PROFILE_WEIGHTS[i + 1]);
+      expect(ACTOR_SCORE_MULTIPLIERS[i]).toBeGreaterThan(ACTOR_SCORE_MULTIPLIERS[i + 1]);
+    }
+
+    // Decaimiento temporal: hoy (~1.0) > 1 año (~0.68) > 4 años (~0.39) >= suelo 0.35
+    const now = Date.parse('2026-12-22T00:00:00Z');
+    const today = computeRecencyFactor(new Date(now), now);
+    const oneYearAgo = computeRecencyFactor(new Date(now - 365 * 86_400_000), now);
+    const fourYearsAgo = computeRecencyFactor(new Date(now - 4 * 365 * 86_400_000), now);
+    const twentyYearsAgo = computeRecencyFactor(new Date(now - 20 * 365 * 86_400_000), now);
+
+    expect(today).toBeCloseTo(1.0, 2);
+    expect(oneYearAgo).toBeCloseTo(0.675, 2);
+    expect(today).toBeGreaterThan(oneYearAgo);
+    expect(oneYearAgo).toBeGreaterThan(fourYearsAgo);
+    expect(twentyYearsAgo).toBeGreaterThanOrEqual(0.35);
+    expect(computeRecencyFactor(null, now)).toBeCloseTo(0.65, 2);
+  });
+
+  it('aplica aleatoriedad controlada dentro del top cuando randomize=true', async () => {
+    const agent = request.agent(app);
+    await agent.post('/api/auth/register').send({ email: 'random.rec@example.com', password: 'Password123' });
+
+    const picks = new Set<string>();
+    for (let i = 0; i < 18; i++) {
+      const res = await agent.post('/api/recommendations/next').send({
+        countryCode: 'ES',
+        onlyUnwatched: true,
+        randomize: true,
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.recommendation).not.toBeNull();
+      expect(Array.isArray(res.body.tasteSummary.topActors)).toBe(true);
+      picks.add(res.body.recommendation.id);
+    }
+
+    // Con 18 tiradas sobre el top 5, deben aparecer al menos 2 películas distintas
+    expect(picks.size).toBeGreaterThanOrEqual(2);
+  });
+
+  it('filtra recomendaciones por actor/es y por director', async () => {
+    const agent = request.agent(app);
+    await agent.post('/api/auth/register').send({ email: 'cast.dir@example.com', password: 'Password123' });
+
+    const meta = await agent.get('/api/movies/metadata?country=ES');
+    expect(meta.status).toBe(200);
+    expect(meta.body.actors).toContain('Ricardo Darín');
+    expect(meta.body.directors).toContain('Denis Villeneuve');
+
+    // Filtrar por actor
+    const byActor = await agent.post('/api/recommendations/next').send({
+      countryCode: 'ES',
+      onlyUnwatched: true,
+      actors: ['Ricardo Darín'],
+      actorsMatch: 'any',
+      randomize: false,
+    });
+    expect(byActor.status).toBe(200);
+    expect(byActor.body.recommendation).not.toBeNull();
+    expect(byActor.body.recommendation.cast).toContain('Ricardo Darín');
+
+    // Filtrar por director
+    const byDirector = await agent.post('/api/recommendations/next').send({
+      countryCode: 'ES',
+      onlyUnwatched: true,
+      directors: ['Denis Villeneuve'],
+      randomize: false,
+    });
+    expect(byDirector.status).toBe(200);
+    expect(byDirector.body.recommendation).not.toBeNull();
+    expect(byDirector.body.recommendation.director).toBe('Denis Villeneuve');
   });
 });
