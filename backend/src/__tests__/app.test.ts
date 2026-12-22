@@ -478,13 +478,18 @@ describe('CineMatch API & Seguridad End-to-End', () => {
     expect(byDirector.body.recommendation.director).toBe('Denis Villeneuve');
   });
 
-  it('nunca se queda sin ideas y no repite películas pasadas en la misma sesión', async () => {
+  it('nunca se queda sin ideas, respeta siempre la plataforma elegida y no repite en la misma sesión', async () => {
     const agent = request.agent(app);
     await agent.post('/api/auth/register').send({ email: 'never.empty@example.com', password: 'Password123' });
 
-    // Filtro imposible: debe relajar filtros y devolver igualmente una recomendación
+    const meta = await agent.get('/api/movies/metadata?country=ES');
+    const rtve = meta.body.platforms.find((p: { slug: string }) => p.slug === 'rtve-play');
+    expect(rtve).toBeDefined();
+
+    // Filtro imposible combinado con plataforma concreta: relaja filtros pero NUNCA sale de RTVE Play
     const impossible = await agent.post('/api/recommendations/next').send({
       countryCode: 'ES',
+      platformIds: [rtve.id],
       onlyUnwatched: true,
       directors: ['Director Que No Existe'],
       minRating: 9.9,
@@ -495,6 +500,9 @@ describe('CineMatch API & Seguridad End-to-End', () => {
     expect(impossible.body.recommendation).not.toBeNull();
     expect(impossible.body.relaxedFilters).toBe(true);
     expect(typeof impossible.body.fallbackReason).toBe('string');
+    expect(
+      impossible.body.recommendation.platforms.some((p: { slug: string }) => p.slug === 'rtve-play')
+    ).toBe(true);
 
     // Pasar 6 películas en la misma sesión: ninguna debe repetirse
     const seenInSession: string[] = [];

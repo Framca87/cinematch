@@ -763,11 +763,11 @@ export async function getNextRecommendation(
         matchPenalty: 2,
       },
     },
-    // Nivel 2: relajar filtros secundarios (año, duración, nota mínima, doblaje/subtítulos)
+    // Nivel 2: relajar filtros secundarios (año, duración, nota mínima, doblaje/subtítulos) — plataformas inamovibles
     {
       relaxed: true,
       reason:
-        'No quedaban coincidencias exactas en esta sesión. Ampliamos año, duración, nota mínima o audio/subtítulos.',
+        'No quedaban coincidencias exactas en esta sesión. Ampliamos año, duración, nota mínima o audio/subtítulos dentro de tus plataformas.',
       opts: {
         respectOnlyUnwatched: true,
         respectSelectedPlatforms: true,
@@ -783,35 +783,15 @@ export async function getNextRecommendation(
         matchPenalty: 8,
       },
     },
-    // Nivel 3: abrir a otras plataformas manteniendo idioma y géneros excluidos
+    // Nivel 3: relajar idioma, géneros incluidos y actor/director (manteniendo plataformas y excludeGenres)
     {
       relaxed: true,
       reason:
-        'No quedaban más opciones en tus plataformas elegidas con estos filtros. Te sugerimos una alternativa del catálogo.',
+        'Agotaste las opciones con tus filtros actuales en esta sesión. Te proponemos una película afín de tus plataformas ampliando idioma, género o reparto.',
       opts: {
         respectOnlyUnwatched: true,
-        respectSelectedPlatforms: false,
-        requireAnySubscription: false,
-        respectLanguage: true,
-        respectAudioSubs: false,
-        respectIncludeGenres: true,
-        respectExcludeGenres: true,
-        respectActorsDirectors: true,
-        respectSecondary: false,
-        allowSkipped: true,
-        respectSessionExclude: true,
-        matchPenalty: 12,
-      },
-    },
-    // Nivel 4: relajar idioma, géneros incluidos y actor/director (manteniendo excludeGenres)
-    {
-      relaxed: true,
-      reason:
-        'Agotaste las opciones con tus filtros actuales en esta sesión. Te proponemos una película afín ampliando idioma, género o reparto.',
-      opts: {
-        respectOnlyUnwatched: true,
-        respectSelectedPlatforms: false,
-        requireAnySubscription: false,
+        respectSelectedPlatforms: true,
+        requireAnySubscription: true,
         respectLanguage: false,
         respectAudioSubs: false,
         respectIncludeGenres: false,
@@ -820,38 +800,18 @@ export async function getNextRecommendation(
         respectSecondary: false,
         allowSkipped: true,
         respectSessionExclude: true,
-        matchPenalty: 16,
+        matchPenalty: 14,
       },
     },
-    // Nivel 5: cualquier película no vista no descartada (sin repetir en esta sesión)
+    // Nivel 4: cualquier película no vista no descartada dentro de tus plataformas (sin repetir en esta sesión)
     {
       relaxed: true,
       reason:
-        'Ampliando al resto del catálogo no visto para seguir ofreciéndote ideas en esta sesión.',
+        'Ampliando al resto del catálogo no visto de tus plataformas para seguir ofreciéndote ideas en esta sesión.',
       opts: {
         respectOnlyUnwatched: true,
-        respectSelectedPlatforms: false,
-        requireAnySubscription: false,
-        respectLanguage: false,
-        respectAudioSubs: false,
-        respectIncludeGenres: false,
-        respectExcludeGenres: false,
-        respectActorsDirectors: false,
-        respectSecondary: false,
-        allowSkipped: true,
-        respectSessionExclude: true,
-        matchPenalty: 20,
-      },
-    },
-    // Nivel 6: permitir películas ya vistas (priorizando las vistas hace más tiempo, sin repetir en sesión)
-    {
-      relaxed: true,
-      reason:
-        'Has recorrido todas las películas no vistas en esta sesión. Te proponemos un re-visionado que hace tiempo no ves.',
-      opts: {
-        respectOnlyUnwatched: false,
-        respectSelectedPlatforms: false,
-        requireAnySubscription: false,
+        respectSelectedPlatforms: true,
+        requireAnySubscription: true,
         respectLanguage: false,
         respectAudioSubs: false,
         respectIncludeGenres: false,
@@ -863,15 +823,35 @@ export async function getNextRecommendation(
         matchPenalty: 18,
       },
     },
-    // Nivel 7: último recurso absoluto si se recorrió el 100% del catálogo en una sola sesión
+    // Nivel 5: permitir películas ya vistas de tus plataformas (priorizando las vistas hace más tiempo, sin repetir en sesión)
     {
       relaxed: true,
       reason:
-        'Has recorrido todo el catálogo disponible en esta sesión. Volvemos a proponerte una de las mejores opciones.',
+        'Has recorrido todas las películas no vistas de tus plataformas en esta sesión. Te proponemos un re-visionado que hace tiempo no ves.',
       opts: {
         respectOnlyUnwatched: false,
-        respectSelectedPlatforms: false,
-        requireAnySubscription: false,
+        respectSelectedPlatforms: true,
+        requireAnySubscription: true,
+        respectLanguage: false,
+        respectAudioSubs: false,
+        respectIncludeGenres: false,
+        respectExcludeGenres: false,
+        respectActorsDirectors: false,
+        respectSecondary: false,
+        allowSkipped: true,
+        respectSessionExclude: true,
+        matchPenalty: 18,
+      },
+    },
+    // Nivel 6: último recurso absoluto si se recorrió el 100% de tus plataformas en una sola sesión
+    {
+      relaxed: true,
+      reason:
+        'Has recorrido todo el catálogo disponible en tus plataformas durante esta sesión. Volvemos a proponerte una de las mejores opciones.',
+      opts: {
+        respectOnlyUnwatched: false,
+        respectSelectedPlatforms: true,
+        requireAnySubscription: true,
         respectLanguage: false,
         respectAudioSubs: false,
         respectIncludeGenres: false,
