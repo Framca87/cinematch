@@ -9,11 +9,12 @@ import { seedDatabase } from '../db/seed.js';
 import { ImdbConnector } from '../ingestion/connectors/imdbConnector.js';
 import { JustWatchConnector } from '../ingestion/connectors/justwatchConnector.js';
 import { SourceGuard } from '../ingestion/rateLimiter.js';
-import { scaleLetterboxdRating } from '../letterboxd/parser.js';
+import { mergeLetterboxdEntries, scaleLetterboxdRating } from '../letterboxd/parser.js';
 import {
   ACTOR_PROFILE_WEIGHTS,
   ACTOR_SCORE_MULTIPLIERS,
   computeRecencyFactor,
+  computeRewatchAdjustment,
 } from '../recommendations/engine.js';
 
 describe('CineMatch API & Seguridad End-to-End', () => {
@@ -475,5 +476,132 @@ describe('CineMatch API & Seguridad End-to-End', () => {
     expect(byDirector.status).toBe(200);
     expect(byDirector.body.recommendation).not.toBeNull();
     expect(byDirector.body.recommendation.director).toBe('Denis Villeneuve');
+  });
+
+  it('nunca se queda sin ideas y no repite películas pasadas en la misma sesión', async () => {
+    const agent = request.agent(app);
+    await agent.post('/api/auth/register').send({ email: 'never.empty@example.com', password: 'Password123' });
+
+    // Filtro imposible: debe relajar filtros y devolver igualmente una recomendación
+    const impossible = await agent.post('/api/recommendations/next').send({
+      countryCode: 'ES',
+      onlyUnwatched: true,
+      directors: ['Director Que No Existe'],
+      minRating: 9.9,
+      maxRuntime: 35,
+      randomize: false,
+    });
+    expect(impossible.status).toBe(200);
+    expect(impossible.body.recommendation).not.toBeNull();
+    expect(impossible.body.relaxedFilters).toBe(true);
+    expect(typeof impossible.body.fallbackReason).toBe('string');
+
+    // Pasar 6 películas en la misma sesión: ninguna debe repetirse
+    const seenInSession: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const next = await agent.post('/api/recommendations/next').send({
+        countryCode: 'ES',
+        onlyUnwatched: true,
+        excludeMovieIds: seenInSession,
+        randomize: false,
+      });
+      expect(next.status).toBe(200);
+      const id = next.body.recommendation.id as string;
+      expect(seenInSession).not.toContain(id);
+      seenInSession.push(id);
+    }
+    expect(new Set(seenInSession).size).toBe(6);
+  });
+
+  it('permite listar y eliminar películas de not_interested', async () => {
+    const agent = request.agent(app);
+    await agent.post('/api/auth/register').send({ email: 'restore.ni@example.com', password: 'Password123' });
+
+    const first = await agent.post('/api/recommendations/next').send({
+      countryCode: 'ES',
+      onlyUnwatched: true,
+      randomize: false,
+    });
+    const movieId = first.body.recommendation.id as string;
+
+    await agent.post('/api/recommendations/feedback').send({
+      movieId,
+      status: 'not_interested',
+    });
+
+    const list1 = await agent.get('/api/recommendations/not-interested');
+    expect(list1.status).toBe(200);
+    expect(list1.body.items.some((i: { movieId: string }) => i.movieId === movieId)).toBe(true);
+
+    const del = await agent.delete(`/api/recommendations/not-interested/${movieId}`);
+    expect(del.status).toBe(200);
+    expect(del.body.restored).toBe(true);
+
+    const list2 = await agent.get('/api/recommendations/not-interested');
+    expect(list2.body.items.some((i: { movieId: string }) => i.movieId === movieId)).toBe(false);
+  });
+
+  it('pondera inversamente películas ya vistas y usa solo la última calificación ante re-visionados', async () => {
+    const now = Date.parse('2026-12-22T00:00:00Z');
+    const seenYesterday = computeRewatchAdjustment(new Date(now - 1 * 86_400_000), 9, now);
+    const seenSixMonths = computeRewatchAdjustment(new Date(now - 180 * 86_400_000), 9, now);
+    const seenThreeYears = computeRewatchAdjustment(new Date(now - 3 * 365 * 86_400_000), 9, now);
+
+    // Cuanto más tiempo lleve sin verse, mejor puntuación de re-visionado
+    expect(seenThreeYears.scoreDelta).toBeGreaterThan(seenSixMonths.scoreDelta);
+    expect(seenSixMonths.scoreDelta).toBeGreaterThan(seenYesterday.scoreDelta);
+    expect(seenThreeYears.scoreDelta).toBeGreaterThan(0);
+
+    // Letterboxd merge: si aparece dos veces, conserva la última fecha y última calificación
+    const merged = mergeLetterboxdEntries([
+      {
+        title: 'Oldboy',
+        year: 2003,
+        rating1To10: 9,
+        watchedAt: new Date('2026-06-01T00:00:00Z'),
+        tmdbId: 670,
+      },
+      {
+        title: 'Oldboy',
+        year: 2003,
+        rating1To10: 4,
+        watchedAt: new Date('2021-01-10T00:00:00Z'),
+        tmdbId: 670,
+      },
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].rating1To10).toBe(9);
+    expect(merged[0].watchedAt?.toISOString().startsWith('2026-06-01')).toBe(true);
+
+    // En POST /api/watched, un visionado más reciente reemplaza la nota y uno más antiguo no la pisa
+    const agent = request.agent(app);
+    await agent.post('/api/auth/register').send({ email: 'rewatch.latest@example.com', password: 'Password123' });
+    const search = await agent.get('/api/movies/search?q=Oldboy');
+    const oldboyId = search.body.results[0].id as string;
+
+    await agent.post('/api/watched').send({
+      movieId: oldboyId,
+      rating: 5,
+      watchedAt: '2023-05-01',
+      source: 'manual',
+    });
+    await agent.post('/api/watched').send({
+      movieId: oldboyId,
+      rating: 9,
+      watchedAt: '2026-10-01',
+      source: 'manual',
+    });
+    // Visionado más antiguo posterior no debe pisar la última nota (9)
+    await agent.post('/api/watched').send({
+      movieId: oldboyId,
+      rating: 3,
+      watchedAt: '2020-02-01',
+      source: 'manual',
+    });
+
+    const watched = await agent.get('/api/watched');
+    const item = watched.body.items.find((i: { movieId: string }) => i.movieId === oldboyId);
+    expect(item.rating).toBe(9);
+    expect(String(item.watchedAt).startsWith('2026-10-01')).toBe(true);
   });
 });

@@ -203,8 +203,12 @@ export function createWatchedRouter(db: DbClient, ingestion: IngestionService): 
         `INSERT INTO user_watched_movies (id, user_id, movie_id, rating_1_to_10, watched_at, source, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, NOW())
          ON CONFLICT (user_id, movie_id) DO UPDATE SET
-           rating_1_to_10 = COALESCE(EXCLUDED.rating_1_to_10, user_watched_movies.rating_1_to_10),
-           watched_at = EXCLUDED.watched_at,
+           rating_1_to_10 = CASE
+             WHEN EXCLUDED.watched_at >= user_watched_movies.watched_at
+               THEN COALESCE(EXCLUDED.rating_1_to_10, user_watched_movies.rating_1_to_10)
+             ELSE COALESCE(user_watched_movies.rating_1_to_10, EXCLUDED.rating_1_to_10)
+           END,
+           watched_at = GREATEST(user_watched_movies.watched_at, EXCLUDED.watched_at),
            updated_at = NOW()`,
         [crypto.randomUUID(), req.auth!.userId, movieId, rating, watchedAt.toISOString(), parsed.data.source]
       );

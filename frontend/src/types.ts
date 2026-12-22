@@ -74,6 +74,8 @@ export interface RecommendationResponse {
   recommendation: RecommendedMovie | null;
   totalCandidates: number;
   skippedCount: number;
+  relaxedFilters?: boolean;
+  fallbackReason?: string | null;
   tasteSummary: {
     watchedCount: number;
     ratedCount: number;
@@ -82,6 +84,18 @@ export interface RecommendationResponse {
     topDirectors: string[];
     topActors: string[];
   };
+}
+
+export interface NotInterestedItem {
+  movieId: string;
+  title: string;
+  originalTitle: string;
+  originalLanguage: string;
+  year: number | null;
+  director: string | null;
+  genres: string[];
+  posterUrl: string | null;
+  dismissedAt: string;
 }
 
 export interface WatchedMovieItem {

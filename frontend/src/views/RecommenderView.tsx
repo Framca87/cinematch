@@ -256,16 +256,11 @@ export function RecommenderView({
     setError(null);
     setAnsweredSeen('idle');
 
-    const accumulated = [...new Set([...sessionSeenIds, rec.id])];
-    const total = data?.totalCandidates ?? 0;
-    const cycleCompleted = total > 1 && accumulated.length >= total;
-    const nextExclude = cycleCompleted ? [rec.id] : accumulated;
-
+    // Nunca reiniciar sessionSeenIds al pasar: así jamás vuelve a recomendarse en esta misma sesión
+    const nextExclude = [...new Set([...sessionSeenIds, rec.id])];
     setSessionSeenIds(nextExclude);
     setFeedbackMessage(
-      cycleCompleted
-        ? `Has visto todas las propuestas disponibles. Volvemos a empezar para que no te pierdas «${rec.title}» en otro momento.`
-        : `Pasamos «${rec.title}» por ahora. Seguirá pudiendo aparecer en otra ocasión.`
+      `Pasamos «${rec.title}» por ahora. No volverá a salir en esta sesión, pero sí podrá aparecer en otro momento.`
     );
 
     await fetchNext({ excludeIds: nextExclude });
@@ -716,6 +711,9 @@ export function RecommenderView({
         )}
 
         {feedbackMessage && <div className="alert alert-success">{feedbackMessage}</div>}
+        {data?.relaxedFilters && data.fallbackReason && (
+          <div className="alert alert-info">{data.fallbackReason}</div>
+        )}
         {error && <div className="alert alert-error">{error}</div>}
 
         {loadingRec && !rec ? (

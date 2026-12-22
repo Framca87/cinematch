@@ -3,6 +3,7 @@ import { apiRequest } from '../api/client';
 import type {
   ConnectorStatus,
   CountryOption,
+  NotInterestedItem,
   StreamingPlatform,
   User,
 } from '../types';
@@ -34,6 +35,8 @@ export function ProfileView({
   const [platforms, setPlatforms] = useState<StreamingPlatform[]>([]);
   const [selectedPlatformIds, setSelectedPlatformIds] = useState<string[]>([]);
   const [connectors, setConnectors] = useState<ConnectorStatus | null>(null);
+  const [notInterested, setNotInterested] = useState<NotInterestedItem[]>([]);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
 
   const [letterboxdInput, setLetterboxdInput] = useState(user.letterboxdUsername || '');
   const [loading, setLoading] = useState(true);
@@ -50,13 +53,16 @@ export function ProfileView({
   const loadProfile = useCallback(async (targetCountry: string) => {
     setLoading(true);
     try {
-      const res = await apiRequest<{
-        user: User;
-        selectedPlatformIds: string[];
-        availablePlatforms: StreamingPlatform[];
-        countries: CountryOption[];
-        connectors: ConnectorStatus;
-      }>(`/profile?country=${encodeURIComponent(targetCountry)}`);
+      const [res, dismissed] = await Promise.all([
+        apiRequest<{
+          user: User;
+          selectedPlatformIds: string[];
+          availablePlatforms: StreamingPlatform[];
+          countries: CountryOption[];
+          connectors: ConnectorStatus;
+        }>(`/profile?country=${encodeURIComponent(targetCountry)}`),
+        apiRequest<{ items: NotInterestedItem[] }>('/recommendations/not-interested'),
+      ]);
       onUserUpdated(res.user);
       setDisplayName(res.user.displayName || '');
       setLetterboxdInput(res.user.letterboxdUsername || '');
@@ -64,12 +70,45 @@ export function ProfileView({
       setCountries(res.countries);
       setConnectors(res.connectors);
       setSelectedPlatformIds(res.selectedPlatformIds);
+      setNotInterested(dismissed.items ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo cargar tu perfil.');
     } finally {
       setLoading(false);
     }
   }, [onUserUpdated]);
+
+  async function handleRestoreNotInterested(movieId: string, title: string) {
+    clearAlerts();
+    setRestoringId(movieId);
+    try {
+      await apiRequest(`/recommendations/not-interested/${encodeURIComponent(movieId)}`, {
+        method: 'DELETE',
+      });
+      setNotInterested((prev) => prev.filter((item) => item.movieId !== movieId));
+      onProfileChanged();
+      setMessage(`«${title}» eliminada de descartadas. Volverá a poder recomendarse.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo restaurar la película.');
+    } finally {
+      setRestoringId(null);
+    }
+  }
+
+  async function handleRestoreAllNotInterested() {
+    clearAlerts();
+    setRestoringId('ALL');
+    try {
+      await apiRequest('/recommendations/not-interested', { method: 'DELETE' });
+      setNotInterested([]);
+      onProfileChanged();
+      setMessage('Todas las películas descartadas han sido restauradas.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudieron restaurar las películas.');
+    } finally {
+      setRestoringId(null);
+    }
+  }
 
   useEffect(() => {
     void loadProfile(countryCode);
@@ -405,6 +444,60 @@ export function ProfileView({
                 <strong>Resumen de importación:</strong> {importSummary.totalParsed} leídas ·{' '}
                 {importSummary.imported} nuevas · {importSummary.updated} notas actualizadas ·{' '}
                 {importSummary.skippedDuplicates} duplicados evitados.
+              </div>
+            )}
+          </section>
+
+          <section className="card stack-md">
+            <div className="row-between">
+              <div>
+                <h3>Películas descartadas (No me interesa)</h3>
+                <p className="muted" style={{ marginTop: 4 }}>
+                  Quita cualquier título de esta lista para que el recomendador vuelva a sugerírtelo.
+                </p>
+              </div>
+              {notInterested.length > 1 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={restoringId === 'ALL'}
+                  onClick={() => void handleRestoreAllNotInterested()}
+                >
+                  Restaurar todas ({notInterested.length})
+                </button>
+              )}
+            </div>
+
+            {notInterested.length === 0 ? (
+              <p className="tiny">No tienes películas descartadas ahora mismo.</p>
+            ) : (
+              <div className="stack-sm">
+                {notInterested.map((item) => (
+                  <div
+                    key={item.movieId}
+                    className="row-between"
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      background: '#0d111b',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div>
+                      <strong>{item.title}</strong>{' '}
+                      {item.year && <span className="tiny">({item.year})</span>}
+                      {item.director && <div className="tiny">{item.director}</div>}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={restoringId === item.movieId}
+                      onClick={() => void handleRestoreNotInterested(item.movieId, item.title)}
+                    >
+                      {restoringId === item.movieId ? 'Restaurando...' : 'Quitar de descartadas'}
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </section>

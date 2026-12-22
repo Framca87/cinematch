@@ -109,6 +109,7 @@ export function createRecommendationsRouter(db: DbClient): Router {
              VALUES ($1, $2, $3, $4, NOW(), 'recommendation', NOW())
              ON CONFLICT (user_id, movie_id) DO UPDATE SET
                rating_1_to_10 = EXCLUDED.rating_1_to_10,
+               watched_at = GREATEST(user_watched_movies.watched_at, NOW()),
                updated_at = NOW()`,
             [crypto.randomUUID(), req.auth!.userId, movieId, rating]
           );
@@ -135,6 +136,87 @@ export function createRecommendationsRouter(db: DbClient): Router {
          WHERE user_id = $1 AND status = 'skipped'`,
         [req.auth!.userId]
       );
+      res.json({ cleared: deleted.rowCount });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/not-interested', async (req, res, next) => {
+    try {
+      const rowsRes = await db.query<{
+        movie_id: string;
+        title: string;
+        original_title: string;
+        original_language: string;
+        year: number | null;
+        director: string | null;
+        genres: string[] | null;
+        poster_url: string | null;
+        updated_at: string | Date;
+      }>(
+        `SELECT f.movie_id, m.title, m.original_title, m.original_language,
+                m.year, m.director, m.genres, m.poster_url, f.updated_at
+         FROM recommendation_feedback f
+         INNER JOIN movies m ON m.id = f.movie_id
+         WHERE f.user_id = $1 AND f.status = 'not_interested'
+         ORDER BY f.updated_at DESC`,
+        [req.auth!.userId]
+      );
+
+      res.json({
+        items: rowsRes.rows.map((r) => ({
+          movieId: r.movie_id,
+          title: r.title,
+          originalTitle: r.original_title,
+          originalLanguage: r.original_language,
+          year: r.year,
+          director: r.director,
+          genres: r.genres ?? [],
+          posterUrl: r.poster_url,
+          dismissedAt: r.updated_at,
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/not-interested/:movieId', async (req, res, next) => {
+    try {
+      const { movieId } = req.params;
+      if (!z.string().uuid().safeParse(movieId).success) {
+        res.status(400).json({ error: 'Identificador de película no válido.' });
+        return;
+      }
+
+      const deleted = await db.query<{ movie_id: string }>(
+        `DELETE FROM recommendation_feedback
+         WHERE user_id = $1 AND movie_id = $2 AND status = 'not_interested'
+         RETURNING movie_id`,
+        [req.auth!.userId, movieId]
+      );
+
+      if (deleted.rows.length === 0) {
+        res.status(404).json({ error: 'Esa película no está en tu lista de descartadas.' });
+        return;
+      }
+
+      invalidateUserTasteProfile(req.auth!.userId);
+      res.json({ restored: true, movieId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/not-interested', async (req, res, next) => {
+    try {
+      const deleted = await db.query(
+        `DELETE FROM recommendation_feedback
+         WHERE user_id = $1 AND status = 'not_interested'`,
+        [req.auth!.userId]
+      );
+      invalidateUserTasteProfile(req.auth!.userId);
       res.json({ cleared: deleted.rowCount });
     } catch (err) {
       next(err);

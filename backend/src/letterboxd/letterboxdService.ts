@@ -136,13 +136,15 @@ export class LetterboxdService {
       const existing = await this.db.query<{
         id: string;
         rating_1_to_10: number | null;
+        watched_at: string | Date;
         source: string;
       }>(
-        'SELECT id, rating_1_to_10, source FROM user_watched_movies WHERE user_id = $1 AND movie_id = $2',
+        'SELECT id, rating_1_to_10, watched_at, source FROM user_watched_movies WHERE user_id = $1 AND movie_id = $2',
         [userId, movieId]
       );
 
-      const watchedAtIso = (entry.watchedAt ?? new Date()).toISOString();
+      const watchedAtDate = entry.watchedAt ?? new Date();
+      const watchedAtIso = watchedAtDate.toISOString();
 
       if (existing.rows.length === 0) {
         await this.db.query(
@@ -153,18 +155,29 @@ export class LetterboxdService {
         imported++;
       } else {
         const cur = existing.rows[0];
-        // No sobrescribir una nota manual ya asignada; solo completar o actualizar si viene de Letterboxd
-        const shouldUpdateRating =
-          entry.rating1To10 !== null &&
-          (cur.rating_1_to_10 === null || cur.source === 'letterboxd') &&
-          cur.rating_1_to_10 !== entry.rating1To10;
+        const curMs = new Date(cur.watched_at).getTime();
+        const isMoreRecent = entry.watchedAt !== null && entry.watchedAt.getTime() > curMs;
 
-        if (shouldUpdateRating) {
+        // Usar siempre la última visualización y su última calificación; si es más antigua, no sobrescribir una nota más reciente
+        const shouldUpdate =
+          isMoreRecent ||
+          (entry.rating1To10 !== null &&
+            (cur.rating_1_to_10 === null ||
+              (cur.source === 'letterboxd' &&
+                entry.watchedAt !== null &&
+                entry.watchedAt.getTime() >= curMs)) &&
+            cur.rating_1_to_10 !== entry.rating1To10);
+
+        if (shouldUpdate) {
+          const nextRating = isMoreRecent
+            ? (entry.rating1To10 ?? cur.rating_1_to_10)
+            : (entry.rating1To10 ?? cur.rating_1_to_10);
+          const nextWatchedAt = isMoreRecent ? watchedAtIso : new Date(cur.watched_at).toISOString();
           await this.db.query(
             `UPDATE user_watched_movies
-             SET rating_1_to_10 = $1, updated_at = NOW()
-             WHERE id = $2`,
-            [entry.rating1To10, cur.id]
+             SET rating_1_to_10 = $1, watched_at = $2, updated_at = NOW()
+             WHERE id = $3`,
+            [nextRating, nextWatchedAt, cur.id]
           );
           updated++;
         } else {

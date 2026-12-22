@@ -72,6 +72,7 @@ export interface RecommendedMovieDto {
 }
 
 interface WatchedRow {
+  movie_id: string;
   rating_1_to_10: number | null;
   watched_at: string | Date | null;
   genres: string[] | null;
@@ -105,6 +106,40 @@ export function computeRecencyFactor(
   const daysAgo = Math.max(0, (nowMs - watchedMs) / 86_400_000);
   const decay = Math.pow(0.5, daysAgo / RECENCY_HALF_LIFE_DAYS);
   return RECENCY_MIN_FLOOR + (1 - RECENCY_MIN_FLOOR) * decay;
+}
+
+/**
+ * Ajuste inverso para recomendar películas YA VISTAS según su última visualización:
+ * - Cuanto más reciente se vio, mayor penalización (hasta -14 puntos si se vio hoy).
+ * - Cuanto más tiempo lleve sin verse, mejor (penalización tiende a 0 y suma bonus de nostalgia si gustó).
+ */
+export function computeRewatchAdjustment(
+  lastWatchedAt: string | Date | null | undefined,
+  rating: number | null | undefined,
+  nowMs: number = Date.now()
+): { scoreDelta: number; daysSinceLastWatch: number | null } {
+  if (!lastWatchedAt) {
+    return { scoreDelta: -2, daysSinceLastWatch: null };
+  }
+  const watchedMs =
+    lastWatchedAt instanceof Date ? lastWatchedAt.getTime() : new Date(lastWatchedAt).getTime();
+  if (!Number.isFinite(watchedMs)) {
+    return { scoreDelta: -2, daysSinceLastWatch: null };
+  }
+  const daysAgo = Math.max(0, (nowMs - watchedMs) / 86_400_000);
+  const recentPenalty = 14 * Math.pow(0.5, daysAgo / 180);
+
+  let nostalgiaBonus = 0;
+  if (rating !== null && rating !== undefined && rating >= 7 && daysAgo >= 365) {
+    const ratingStrength = (rating - 6) / 4; // 0.25..1.0
+    const ageRamp = Math.min(1, (daysAgo - 365) / 730); // alcanza el máximo a los 3 años
+    nostalgiaBonus = Math.min(2.0, ratingStrength * ageRamp * 2.0);
+  }
+
+  return {
+    scoreDelta: nostalgiaBonus - recentPenalty,
+    daysSinceLastWatch: Math.floor(daysAgo),
+  };
 }
 
 /**
@@ -188,10 +223,11 @@ export async function buildTasteProfile(db: DbClient, userId: string): Promise<T
   if (cached) return cached;
 
   const res = await db.query<WatchedRow>(
-    `SELECT w.rating_1_to_10, w.watched_at, m.genres, m.director, m."cast", m.year, m.original_language
+    `SELECT w.movie_id, w.rating_1_to_10, w.watched_at, m.genres, m.director, m."cast", m.year, m.original_language
      FROM user_watched_movies w
      INNER JOIN movies m ON m.id = w.movie_id
-     WHERE w.user_id = $1`,
+     WHERE w.user_id = $1
+     ORDER BY w.watched_at DESC, w.updated_at DESC`,
     [userId]
   );
 
@@ -201,11 +237,17 @@ export async function buildTasteProfile(db: DbClient, userId: string): Promise<T
   const decadeWeights = new Map<number, number>();
   const languageWeights = new Map<string, number>();
 
+  let watchedCount = 0;
   let ratedCount = 0;
   let ratingSum = 0;
   const nowMs = Date.now();
+  const seenMovies = new Set<string>();
 
   for (const row of res.rows) {
+    // Si hubiera varios registros de la misma película, solo cuenta su última visualización y calificación
+    if (seenMovies.has(row.movie_id)) continue;
+    seenMovies.add(row.movie_id);
+    watchedCount++;
     // Centramos las notas alrededor de 5.5 para premiar 7-10 y penalizar 1-4.
     // Si una película está vista sin nota, aporta afinidad positiva leve (+0.4).
     const baseDelta =
@@ -249,7 +291,7 @@ export async function buildTasteProfile(db: DbClient, userId: string): Promise<T
 
   const profile: TasteProfile = {
     userId,
-    watchedCount: res.rows.length,
+    watchedCount,
     ratedCount,
     averageRating: ratedCount > 0 ? Math.round((ratingSum / ratedCount) * 10) / 10 : null,
     genreWeights,
@@ -288,6 +330,8 @@ export async function getNextRecommendation(
   recommendation: RecommendedMovieDto | null;
   totalCandidates: number;
   skippedCount: number;
+  relaxedFilters: boolean;
+  fallbackReason: string | null;
   tasteSummary: {
     watchedCount: number;
     ratedCount: number;
@@ -299,6 +343,7 @@ export async function getNextRecommendation(
 }> {
   const countryCode = (filters.countryCode || 'ES').toUpperCase();
   const profile = await buildTasteProfile(db, userId);
+  const nowMs = Date.now();
 
   // Obtener plataformas seleccionadas: o bien las del filtro, o las del perfil del usuario
   let effectivePlatformIds = filters.platformIds;
@@ -313,14 +358,23 @@ export async function getNextRecommendation(
     effectivePlatformIds = upRes.rows.map((r) => r.platform_id);
   }
 
-  // Historial de películas vistas del usuario
-  const watchedRes = await db.query<{ movie_id: string; rating_1_to_10: number | null }>(
-    'SELECT movie_id, rating_1_to_10 FROM user_watched_movies WHERE user_id = $1',
+  // Historial de películas vistas del usuario (ordenado por última visualización; si hubiera repetidas, solo la última)
+  const watchedRes = await db.query<{
+    movie_id: string;
+    rating_1_to_10: number | null;
+    watched_at: string | Date | null;
+  }>(
+    `SELECT movie_id, rating_1_to_10, watched_at
+     FROM user_watched_movies
+     WHERE user_id = $1
+     ORDER BY watched_at DESC, updated_at DESC`,
     [userId]
   );
-  const watchedMap = new Map<string, number | null>();
+  const watchedMap = new Map<string, { rating: number | null; lastWatchedAt: string | Date | null }>();
   for (const r of watchedRes.rows) {
-    watchedMap.set(r.movie_id, r.rating_1_to_10);
+    if (!watchedMap.has(r.movie_id)) {
+      watchedMap.set(r.movie_id, { rating: r.rating_1_to_10, lastWatchedAt: r.watched_at });
+    }
   }
 
   // Feedback del usuario (not_interested / skipped)
@@ -401,234 +455,460 @@ export async function getNextRecommendation(
     userRating: number | null;
   }
 
-  const candidates: ScoredCandidate[] = [];
-
-  for (const movie of moviesRes.rows) {
-    // 1) Nunca recomendar películas descartadas como "No me interesa"
-    if (notInterestedIds.has(movie.id)) continue;
-
-    // 2) Excluir películas ya vistas si el toggle está activado (default: true)
-    const alreadyWatched = watchedMap.has(movie.id);
-    if (filters.onlyUnwatched && alreadyWatched) continue;
-
-    // 3) Filtrar por plataformas de suscripción seleccionadas
-    const allOffers = availByMovie.get(movie.id) ?? [];
-    const subOffers = allOffers.filter((o) => o.availabilityType === 'subscription');
-    let matchedPlatforms: PlatformOfferDto[];
-    let otherPlatforms: PlatformOfferDto[];
-
-    if (selectedPlatformSet.size > 0) {
-      matchedPlatforms = subOffers.filter((o) => selectedPlatformSet.has(o.platformId));
-      if (matchedPlatforms.length === 0) continue;
-      otherPlatforms = allOffers.filter(
-        (o) => !selectedPlatformSet.has(o.platformId) || o.availabilityType !== 'subscription'
-      );
-    } else {
-      // Si el usuario aún no ha seleccionado plataformas, permitimos explorar suscripciones del país
-      if (subOffers.length === 0) continue;
-      matchedPlatforms = subOffers;
-      otherPlatforms = allOffers.filter((o) => o.availabilityType !== 'subscription');
-    }
-
-    // 4) Filtro de idioma original
-    const origLang = (movie.original_language || '').toLowerCase();
-    if (langSet.size > 0 && !langSet.has(origLang)) continue;
-
-    // 5) Filtro de doblaje / subtítulos
-    const audioLangs = [
-      ...(movie.available_languages?.audio ?? []),
-      ...matchedPlatforms.flatMap((p) => p.audioLanguages),
-    ];
-    const subLangs = [
-      ...(movie.available_languages?.subtitles ?? []),
-      ...matchedPlatforms.flatMap((p) => p.subtitleLanguages),
-    ];
-
-    if (filters.dubMode === 'dubbed_es') {
-      const hasSpanishAudio = origLang === 'es' || hasLanguage(audioLangs, 'es');
-      if (!hasSpanishAudio) continue;
-    }
-
-    if (filters.requireSpanishSubtitles) {
-      const hasSpanishSubs = origLang === 'es' || hasLanguage(subLangs, 'es');
-      if (!hasSpanishSubs) continue;
-    }
-
-    // 6) Filtro de géneros (incluir / excluir)
-    const movieGenres = movie.genres ?? [];
-    const movieGenresLower = movieGenres.map((g) => g.toLowerCase());
-    if (excludeGenres.size > 0 && movieGenresLower.some((g) => excludeGenres.has(g))) {
-      continue;
-    }
-    if (includeGenres.length > 0 && !includeGenres.some((g) => movieGenresLower.includes(g))) {
-      continue;
-    }
-
-    // 6b) Filtro activable de actor/es y director/es
-    if (filterActors.length > 0) {
-      const movieCastLower = (movie.cast ?? []).map((a) => a.trim().toLowerCase());
-      const matchesActor =
-        actorsMatch === 'all'
-          ? filterActors.every((a) => movieCastLower.includes(a))
-          : filterActors.some((a) => movieCastLower.includes(a));
-      if (!matchesActor) continue;
-    }
-
-    if (filterDirectors.size > 0) {
-      const movieDirectorLower = (movie.director ?? '').trim().toLowerCase();
-      if (!movieDirectorLower || !filterDirectors.has(movieDirectorLower)) continue;
-    }
-
-    // 7) Filtro de año y duración
-    if (filters.yearFrom && (!movie.year || movie.year < filters.yearFrom)) continue;
-    if (filters.yearTo && (!movie.year || movie.year > filters.yearTo)) continue;
-    if (filters.maxRuntime && (!movie.runtime || movie.runtime > filters.maxRuntime)) continue;
-
-    // 8) Filtro de puntuación mínima
-    const tmdbRating = toNum(movie.tmdb_rating);
-    const imdbRating = toNum(movie.imdb_rating);
-    const combinedRating = getCombinedRating(tmdbRating, imdbRating);
-
-    if (filters.minRating && filters.minRating > 0) {
-      const metric =
-        ratingSource === 'tmdb'
-          ? tmdbRating
-          : ratingSource === 'imdb'
-            ? imdbRating
-            : combinedRating;
-      if (metric === null || metric < filters.minRating) continue;
-    }
-
-    // 9) Puntuación personalizada según el historial del usuario
-    const baseQuality = (combinedRating ?? 6.5) * 1.15;
-    const popBoost = Math.min(2.0, (toNum(movie.popularity) ?? 0) / 100);
-    let affinity = 0;
-    const reasons: string[] = [];
-
-    // Director favorito
-    if (movie.director) {
-      const dirW = profile.directorWeights.get(movie.director) ?? 0;
-      if (dirW !== 0) {
-        affinity += dirW * 2.2;
-        if (dirW > 0.5) {
-          reasons.push(`Te gustó el cine de ${movie.director}`);
-        }
-      }
-    }
-
-    // Afinidad de géneros
-    let genreAffinitySum = 0;
-    const likedMatchingGenres: string[] = [];
-    for (const genre of movieGenres) {
-      const gW = profile.genreWeights.get(genre) ?? 0;
-      genreAffinitySum += gW;
-      if (gW > 0.4) likedMatchingGenres.push(genre);
-    }
-    if (movieGenres.length > 0) {
-      affinity += (genreAffinitySum / Math.sqrt(movieGenres.length)) * 1.6;
-    }
-    if (likedMatchingGenres.length > 0) {
-      reasons.push(`Encaja con tus géneros favoritos: ${likedMatchingGenres.slice(0, 2).join(', ')}`);
-    }
-
-    // Afinidad de reparto: 5 variables independientes (una por cada actor principal)
-    const candidateCast = movie.cast ?? [];
-    const likedActors: Array<{ name: string; contribution: number }> = [];
-    for (let slot = 0; slot < Math.min(5, candidateCast.length); slot++) {
-      const actor = candidateCast[slot];
-      if (!actor) continue;
-      const aW = profile.actorWeights.get(actor) ?? 0;
-      if (aW === 0) continue;
-      const contribution = aW * ACTOR_SCORE_MULTIPLIERS[slot];
-      affinity += contribution;
-      if (contribution > 0.25) {
-        likedActors.push({ name: actor, contribution });
-      }
-    }
-    if (likedActors.length > 0 && reasons.length < 3) {
-      likedActors.sort((a, b) => b.contribution - a.contribution);
-      reasons.push(`Con ${likedActors[0].name}, presente en títulos que valoraste bien`);
-    }
-
-    // Afinidad por década e idioma
-    if (movie.year) {
-      const decade = Math.floor(movie.year / 10) * 10;
-      const dW = profile.decadeWeights.get(decade) ?? 0;
-      affinity += dW * 0.7;
-      if (dW > 0.6 && reasons.length < 3) {
-        reasons.push(`De una época que sueles disfrutar (años ${decade})`);
-      }
-    }
-
-    const lW = profile.languageWeights.get(origLang) ?? 0;
-    affinity += lW * 0.6;
-    if (lW > 0.6 && reasons.length < 3) {
-      reasons.push(`En idioma original ${LANGUAGE_LABELS[origLang] || origLang.toUpperCase()}`);
-    }
-
-    // Razones de respaldo si el usuario es nuevo
-    if (reasons.length === 0) {
-      if (combinedRating !== null && combinedRating >= 8.0) {
-        reasons.push(`Excelente valoración crítica (${combinedRating}/10)`);
-      } else {
-        reasons.push('Disponible en suscripción en tus plataformas');
-      }
-      if (profile.watchedCount === 0) {
-        reasons.push('Valora películas o conecta Letterboxd para afinar tus recomendaciones');
-      }
-    }
-
-    const isSkipped = skippedAtMap.has(movie.id);
-    const totalScore = baseQuality + popBoost + affinity - (isSkipped ? 25 : 0);
-
-    // Porcentaje visual 55–99 %
-    const normalizedMatch = Math.round(
-      Math.max(55, Math.min(99, 64 + (combinedRating ?? 7) * 2.1 + affinity * 2.8))
-    );
-
-    candidates.push({
-      movie,
-      score: totalScore,
-      matchScore: normalizedMatch,
-      reasons: reasons.slice(0, 3),
-      matchedPlatforms,
-      otherPlatforms,
-      tmdbRating,
-      imdbRating,
-      combinedRating,
-      skipped: isSkipped,
-      alreadyWatched,
-      userRating: watchedMap.get(movie.id) ?? null,
-    });
+  interface EvalOptions {
+    respectOnlyUnwatched: boolean;
+    respectSelectedPlatforms: boolean;
+    requireAnySubscription: boolean;
+    respectLanguage: boolean;
+    respectAudioSubs: boolean;
+    respectIncludeGenres: boolean;
+    respectExcludeGenres: boolean;
+    respectActorsDirectors: boolean;
+    respectSecondary: boolean; // yearFrom, yearTo, maxRuntime, minRating
+    allowSkipped: boolean;
+    respectSessionExclude: boolean;
+    matchPenalty: number;
   }
 
-  // Preferir candidatos no omitidos y no mostrados ya en esta sesión
-  const nonSkippedNotSession = candidates.filter((c) => !c.skipped && !sessionExclude.has(c.movie.id));
-  const nonSkipped = candidates.filter((c) => !c.skipped);
-  const notInSession = candidates.filter((c) => !sessionExclude.has(c.movie.id));
+  function formatRewatchAge(days: number): string {
+    if (days >= 365) {
+      const years = Math.floor(days / 365);
+      return years === 1 ? 'más de 1 año' : `más de ${years} años`;
+    }
+    if (days >= 30) {
+      const months = Math.floor(days / 30);
+      return months === 1 ? '1 mes' : `${months} meses`;
+    }
+    return days <= 1 ? 'muy poco' : `${days} días`;
+  }
 
-  const lastExcludedId = filters.excludeMovieIds?.at(-1) ?? null;
-  const nonSkippedExceptLast = lastExcludedId
-    ? nonSkipped.filter((c) => c.movie.id !== lastExcludedId)
-    : nonSkipped;
-  const candidatesExceptLast = lastExcludedId
-    ? candidates.filter((c) => c.movie.id !== lastExcludedId)
-    : candidates;
+  function evaluatePool(opts: EvalOptions): ScoredCandidate[] {
+    const out: ScoredCandidate[] = [];
 
-  const pool =
-    nonSkippedNotSession.length > 0
-      ? nonSkippedNotSession
-      : nonSkippedExceptLast.length > 0
-        ? nonSkippedExceptLast
-        : nonSkipped.length > 0
-          ? nonSkipped
-          : notInSession.length > 0
-            ? notInSession
-            : candidatesExceptLast.length > 0
-              ? candidatesExceptLast
-              : candidates;
+    for (const movie of moviesRes.rows) {
+      // Nunca recomendar películas descartadas como "No me interesa"
+      if (notInterestedIds.has(movie.id)) continue;
 
-  const best = pickWeightedCandidate(pool, Boolean(filters.randomize));
+      // No repetir películas pasadas en esta misma sesión
+      if (opts.respectSessionExclude && sessionExclude.has(movie.id)) continue;
+
+      const isSkipped = skippedAtMap.has(movie.id);
+      if (!opts.allowSkipped && isSkipped) continue;
+
+      const watchedEntry = watchedMap.get(movie.id);
+      const alreadyWatched = watchedEntry !== undefined;
+      if (opts.respectOnlyUnwatched && filters.onlyUnwatched && alreadyWatched) continue;
+
+      const allOffers = availByMovie.get(movie.id) ?? [];
+      const subOffers = allOffers.filter((o) => o.availabilityType === 'subscription');
+      let matchedPlatforms: PlatformOfferDto[];
+      let otherPlatforms: PlatformOfferDto[];
+
+      if (opts.respectSelectedPlatforms && selectedPlatformSet.size > 0) {
+        matchedPlatforms = subOffers.filter((o) => selectedPlatformSet.has(o.platformId));
+        if (matchedPlatforms.length === 0) continue;
+        otherPlatforms = allOffers.filter(
+          (o) => !selectedPlatformSet.has(o.platformId) || o.availabilityType !== 'subscription'
+        );
+      } else if (opts.requireAnySubscription) {
+        if (subOffers.length === 0) continue;
+        matchedPlatforms = subOffers;
+        otherPlatforms = allOffers.filter((o) => o.availabilityType !== 'subscription');
+      } else {
+        matchedPlatforms = subOffers.length > 0 ? subOffers : allOffers;
+        otherPlatforms = subOffers.length > 0 ? allOffers.filter((o) => o.availabilityType !== 'subscription') : [];
+      }
+
+      const origLang = (movie.original_language || '').toLowerCase();
+      if (opts.respectLanguage && langSet.size > 0 && !langSet.has(origLang)) continue;
+
+      if (opts.respectAudioSubs) {
+        const audioLangs = [
+          ...(movie.available_languages?.audio ?? []),
+          ...matchedPlatforms.flatMap((p) => p.audioLanguages),
+        ];
+        const subLangs = [
+          ...(movie.available_languages?.subtitles ?? []),
+          ...matchedPlatforms.flatMap((p) => p.subtitleLanguages),
+        ];
+
+        if (filters.dubMode === 'dubbed_es') {
+          const hasSpanishAudio = origLang === 'es' || hasLanguage(audioLangs, 'es');
+          if (!hasSpanishAudio) continue;
+        }
+
+        if (filters.requireSpanishSubtitles) {
+          const hasSpanishSubs = origLang === 'es' || hasLanguage(subLangs, 'es');
+          if (!hasSpanishSubs) continue;
+        }
+      }
+
+      const movieGenres = movie.genres ?? [];
+      const movieGenresLower = movieGenres.map((g) => g.toLowerCase());
+      if (
+        opts.respectExcludeGenres &&
+        excludeGenres.size > 0 &&
+        movieGenresLower.some((g) => excludeGenres.has(g))
+      ) {
+        continue;
+      }
+      if (
+        opts.respectIncludeGenres &&
+        includeGenres.length > 0 &&
+        !includeGenres.some((g) => movieGenresLower.includes(g))
+      ) {
+        continue;
+      }
+
+      if (opts.respectActorsDirectors) {
+        if (filterActors.length > 0) {
+          const movieCastLower = (movie.cast ?? []).map((a) => a.trim().toLowerCase());
+          const matchesActor =
+            actorsMatch === 'all'
+              ? filterActors.every((a) => movieCastLower.includes(a))
+              : filterActors.some((a) => movieCastLower.includes(a));
+          if (!matchesActor) continue;
+        }
+
+        if (filterDirectors.size > 0) {
+          const movieDirectorLower = (movie.director ?? '').trim().toLowerCase();
+          if (!movieDirectorLower || !filterDirectors.has(movieDirectorLower)) continue;
+        }
+      }
+
+      const tmdbRating = toNum(movie.tmdb_rating);
+      const imdbRating = toNum(movie.imdb_rating);
+      const combinedRating = getCombinedRating(tmdbRating, imdbRating);
+
+      if (opts.respectSecondary) {
+        if (filters.yearFrom && (!movie.year || movie.year < filters.yearFrom)) continue;
+        if (filters.yearTo && (!movie.year || movie.year > filters.yearTo)) continue;
+        if (filters.maxRuntime && (!movie.runtime || movie.runtime > filters.maxRuntime)) continue;
+
+        if (filters.minRating && filters.minRating > 0) {
+          const metric =
+            ratingSource === 'tmdb'
+              ? tmdbRating
+              : ratingSource === 'imdb'
+                ? imdbRating
+                : combinedRating;
+          if (metric === null || metric < filters.minRating) continue;
+        }
+      }
+
+      // Puntuación personalizada según el historial del usuario
+      const baseQuality = (combinedRating ?? 6.5) * 1.15;
+      const popBoost = Math.min(2.0, (toNum(movie.popularity) ?? 0) / 100);
+      let affinity = 0;
+      const reasons: string[] = [];
+
+      // Director favorito
+      if (movie.director) {
+        const dirW = profile.directorWeights.get(movie.director) ?? 0;
+        if (dirW !== 0) {
+          affinity += dirW * 2.2;
+          if (dirW > 0.5) {
+            reasons.push(`Te gustó el cine de ${movie.director}`);
+          }
+        }
+      }
+
+      // Afinidad de géneros
+      let genreAffinitySum = 0;
+      const likedMatchingGenres: string[] = [];
+      for (const genre of movieGenres) {
+        const gW = profile.genreWeights.get(genre) ?? 0;
+        genreAffinitySum += gW;
+        if (gW > 0.4) likedMatchingGenres.push(genre);
+      }
+      if (movieGenres.length > 0) {
+        affinity += (genreAffinitySum / Math.sqrt(movieGenres.length)) * 1.6;
+      }
+      if (likedMatchingGenres.length > 0) {
+        reasons.push(`Encaja con tus géneros favoritos: ${likedMatchingGenres.slice(0, 2).join(', ')}`);
+      }
+
+      // Afinidad de reparto: 5 variables independientes (una por cada actor principal)
+      const candidateCast = movie.cast ?? [];
+      const likedActors: Array<{ name: string; contribution: number }> = [];
+      for (let slot = 0; slot < Math.min(5, candidateCast.length); slot++) {
+        const actor = candidateCast[slot];
+        if (!actor) continue;
+        const aW = profile.actorWeights.get(actor) ?? 0;
+        if (aW === 0) continue;
+        const contribution = aW * ACTOR_SCORE_MULTIPLIERS[slot];
+        affinity += contribution;
+        if (contribution > 0.25) {
+          likedActors.push({ name: actor, contribution });
+        }
+      }
+      if (likedActors.length > 0 && reasons.length < 3) {
+        likedActors.sort((a, b) => b.contribution - a.contribution);
+        reasons.push(`Con ${likedActors[0].name}, presente en títulos que valoraste bien`);
+      }
+
+      // Afinidad por década e idioma
+      if (movie.year) {
+        const decade = Math.floor(movie.year / 10) * 10;
+        const dW = profile.decadeWeights.get(decade) ?? 0;
+        affinity += dW * 0.7;
+        if (dW > 0.6 && reasons.length < 3) {
+          reasons.push(`De una época que sueles disfrutar (años ${decade})`);
+        }
+      }
+
+      const lW = profile.languageWeights.get(origLang) ?? 0;
+      affinity += lW * 0.6;
+      if (lW > 0.6 && reasons.length < 3) {
+        reasons.push(`En idioma original ${LANGUAGE_LABELS[origLang] || origLang.toUpperCase()}`);
+      }
+
+      // Peso inverso por última visualización si ya fue vista (cuanto más tiempo lleve sin verse, mejor)
+      let rewatchDelta = 0;
+      if (alreadyWatched && watchedEntry) {
+        const rewatch = computeRewatchAdjustment(watchedEntry.lastWatchedAt, watchedEntry.rating, nowMs);
+        rewatchDelta = rewatch.scoreDelta;
+        if (rewatch.daysSinceLastWatch !== null && rewatch.daysSinceLastWatch >= 180) {
+          const ageLabel = formatRewatchAge(rewatch.daysSinceLastWatch);
+          const ratingTxt = watchedEntry.rating ? ` (la valoraste con ${watchedEntry.rating}/10)` : '';
+          reasons.unshift(`Hace ${ageLabel} desde tu último visionado${ratingTxt}`);
+        }
+      }
+
+      if (reasons.length === 0) {
+        if (combinedRating !== null && combinedRating >= 8.0) {
+          reasons.push(`Excelente valoración crítica (${combinedRating}/10)`);
+        } else {
+          reasons.push('Disponible en el catálogo para ti');
+        }
+        if (profile.watchedCount === 0) {
+          reasons.push('Valora películas o conecta Letterboxd para afinar tus recomendaciones');
+        }
+      }
+
+      const totalScore =
+        baseQuality + popBoost + affinity + rewatchDelta - (isSkipped ? 25 : 0);
+
+      const normalizedMatch = Math.round(
+        Math.max(
+          35,
+          Math.min(
+            99,
+            64 + (combinedRating ?? 7) * 2.1 + affinity * 2.8 - opts.matchPenalty + Math.min(4, rewatchDelta * 0.5)
+          )
+        )
+      );
+
+      out.push({
+        movie,
+        score: totalScore,
+        matchScore: normalizedMatch,
+        reasons: reasons.slice(0, 3),
+        matchedPlatforms,
+        otherPlatforms,
+        tmdbRating,
+        imdbRating,
+        combinedRating,
+        skipped: isSkipped,
+        alreadyWatched,
+        userRating: watchedEntry?.rating ?? null,
+      });
+    }
+
+    return out;
+  }
+
+  // Cascada progresiva: garantiza que el recomendador NUNCA se quede sin ideas
+  // y NUNCA repita una película de la misma sesión mientras exista otra candidata en catálogo.
+  const cascade: Array<{
+    opts: EvalOptions;
+    relaxed: boolean;
+    reason: string | null;
+  }> = [
+    // Nivel 0: coincidencia exacta
+    {
+      relaxed: false,
+      reason: null,
+      opts: {
+        respectOnlyUnwatched: true,
+        respectSelectedPlatforms: true,
+        requireAnySubscription: true,
+        respectLanguage: true,
+        respectAudioSubs: true,
+        respectIncludeGenres: true,
+        respectExcludeGenres: true,
+        respectActorsDirectors: true,
+        respectSecondary: true,
+        allowSkipped: false,
+        respectSessionExclude: true,
+        matchPenalty: 0,
+      },
+    },
+    // Nivel 1: recuperar películas omitidas en sesiones anteriores (manteniendo sessionExclude)
+    {
+      relaxed: false,
+      reason: null,
+      opts: {
+        respectOnlyUnwatched: true,
+        respectSelectedPlatforms: true,
+        requireAnySubscription: true,
+        respectLanguage: true,
+        respectAudioSubs: true,
+        respectIncludeGenres: true,
+        respectExcludeGenres: true,
+        respectActorsDirectors: true,
+        respectSecondary: true,
+        allowSkipped: true,
+        respectSessionExclude: true,
+        matchPenalty: 2,
+      },
+    },
+    // Nivel 2: relajar filtros secundarios (año, duración, nota mínima, doblaje/subtítulos)
+    {
+      relaxed: true,
+      reason:
+        'No quedaban coincidencias exactas en esta sesión. Ampliamos año, duración, nota mínima o audio/subtítulos.',
+      opts: {
+        respectOnlyUnwatched: true,
+        respectSelectedPlatforms: true,
+        requireAnySubscription: true,
+        respectLanguage: true,
+        respectAudioSubs: false,
+        respectIncludeGenres: true,
+        respectExcludeGenres: true,
+        respectActorsDirectors: true,
+        respectSecondary: false,
+        allowSkipped: true,
+        respectSessionExclude: true,
+        matchPenalty: 8,
+      },
+    },
+    // Nivel 3: abrir a otras plataformas manteniendo idioma y géneros excluidos
+    {
+      relaxed: true,
+      reason:
+        'No quedaban más opciones en tus plataformas elegidas con estos filtros. Te sugerimos una alternativa del catálogo.',
+      opts: {
+        respectOnlyUnwatched: true,
+        respectSelectedPlatforms: false,
+        requireAnySubscription: false,
+        respectLanguage: true,
+        respectAudioSubs: false,
+        respectIncludeGenres: true,
+        respectExcludeGenres: true,
+        respectActorsDirectors: true,
+        respectSecondary: false,
+        allowSkipped: true,
+        respectSessionExclude: true,
+        matchPenalty: 12,
+      },
+    },
+    // Nivel 4: relajar idioma, géneros incluidos y actor/director (manteniendo excludeGenres)
+    {
+      relaxed: true,
+      reason:
+        'Agotaste las opciones con tus filtros actuales en esta sesión. Te proponemos una película afín ampliando idioma, género o reparto.',
+      opts: {
+        respectOnlyUnwatched: true,
+        respectSelectedPlatforms: false,
+        requireAnySubscription: false,
+        respectLanguage: false,
+        respectAudioSubs: false,
+        respectIncludeGenres: false,
+        respectExcludeGenres: true,
+        respectActorsDirectors: false,
+        respectSecondary: false,
+        allowSkipped: true,
+        respectSessionExclude: true,
+        matchPenalty: 16,
+      },
+    },
+    // Nivel 5: cualquier película no vista no descartada (sin repetir en esta sesión)
+    {
+      relaxed: true,
+      reason:
+        'Ampliando al resto del catálogo no visto para seguir ofreciéndote ideas en esta sesión.',
+      opts: {
+        respectOnlyUnwatched: true,
+        respectSelectedPlatforms: false,
+        requireAnySubscription: false,
+        respectLanguage: false,
+        respectAudioSubs: false,
+        respectIncludeGenres: false,
+        respectExcludeGenres: false,
+        respectActorsDirectors: false,
+        respectSecondary: false,
+        allowSkipped: true,
+        respectSessionExclude: true,
+        matchPenalty: 20,
+      },
+    },
+    // Nivel 6: permitir películas ya vistas (priorizando las vistas hace más tiempo, sin repetir en sesión)
+    {
+      relaxed: true,
+      reason:
+        'Has recorrido todas las películas no vistas en esta sesión. Te proponemos un re-visionado que hace tiempo no ves.',
+      opts: {
+        respectOnlyUnwatched: false,
+        respectSelectedPlatforms: false,
+        requireAnySubscription: false,
+        respectLanguage: false,
+        respectAudioSubs: false,
+        respectIncludeGenres: false,
+        respectExcludeGenres: false,
+        respectActorsDirectors: false,
+        respectSecondary: false,
+        allowSkipped: true,
+        respectSessionExclude: true,
+        matchPenalty: 18,
+      },
+    },
+    // Nivel 7: último recurso absoluto si se recorrió el 100% del catálogo en una sola sesión
+    {
+      relaxed: true,
+      reason:
+        'Has recorrido todo el catálogo disponible en esta sesión. Volvemos a proponerte una de las mejores opciones.',
+      opts: {
+        respectOnlyUnwatched: false,
+        respectSelectedPlatforms: false,
+        requireAnySubscription: false,
+        respectLanguage: false,
+        respectAudioSubs: false,
+        respectIncludeGenres: false,
+        respectExcludeGenres: false,
+        respectActorsDirectors: false,
+        respectSecondary: false,
+        allowSkipped: true,
+        respectSessionExclude: false,
+        matchPenalty: 20,
+      },
+    },
+  ];
+
+  let chosenPool: ScoredCandidate[] = [];
+  let relaxedFilters = false;
+  let fallbackReason: string | null = null;
+
+  for (let level = 0; level < cascade.length; level++) {
+    const step = cascade[level];
+    let pool = evaluatePool(step.opts);
+    // En el último recurso absoluto (nivel 7), evitar devolver la misma película recién pasada si hay >1
+    if (level === cascade.length - 1 && pool.length > 1) {
+      const lastExcludedId = filters.excludeMovieIds?.at(-1) ?? null;
+      if (lastExcludedId) {
+        const filtered = pool.filter((c) => c.movie.id !== lastExcludedId);
+        if (filtered.length > 0) pool = filtered;
+      }
+    }
+    if (pool.length > 0) {
+      chosenPool = pool;
+      relaxedFilters = step.relaxed;
+      fallbackReason = step.reason;
+      break;
+    }
+  }
+
+  const best = pickWeightedCandidate(chosenPool, Boolean(filters.randomize));
 
   const tasteSummary = {
     watchedCount: profile.watchedCount,
@@ -644,6 +924,8 @@ export async function getNextRecommendation(
       recommendation: null,
       totalCandidates: 0,
       skippedCount: skippedAtMap.size,
+      relaxedFilters,
+      fallbackReason,
       tasteSummary,
     };
   }
@@ -681,8 +963,10 @@ export async function getNextRecommendation(
       platforms: best.matchedPlatforms,
       otherPlatforms: best.otherPlatforms.slice(0, 4),
     },
-    totalCandidates: nonSkipped.length > 0 ? nonSkipped.length : candidates.length,
-    skippedCount: candidates.filter((c) => c.skipped).length,
+    totalCandidates: chosenPool.length,
+    skippedCount: chosenPool.filter((c) => c.skipped).length,
+    relaxedFilters,
+    fallbackReason,
     tasteSummary,
   };
 }

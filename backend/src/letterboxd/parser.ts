@@ -139,10 +139,19 @@ export function mergeLetterboxdEntries(entries: ParsedLetterboxdEntry[]): Parsed
       continue;
     }
 
-    existing.rating1To10 = entry.rating1To10 ?? existing.rating1To10;
     existing.tmdbId = existing.tmdbId ?? entry.tmdbId;
-    if (entry.watchedAt && (!existing.watchedAt || entry.watchedAt > existing.watchedAt)) {
+
+    // Si hay varias visualizaciones de la misma película, priorizar siempre la más reciente y su calificación
+    const entryMs = entry.watchedAt ? entry.watchedAt.getTime() : null;
+    const existingMs = existing.watchedAt ? existing.watchedAt.getTime() : null;
+
+    if (entryMs !== null && (existingMs === null || entryMs > existingMs)) {
       existing.watchedAt = entry.watchedAt;
+      existing.rating1To10 = entry.rating1To10 ?? existing.rating1To10;
+    } else if (entryMs !== null && existingMs !== null && entryMs === existingMs) {
+      existing.rating1To10 = entry.rating1To10 ?? existing.rating1To10;
+    } else if (existing.rating1To10 === null && entry.rating1To10 !== null) {
+      existing.rating1To10 = entry.rating1To10;
     }
   }
 
